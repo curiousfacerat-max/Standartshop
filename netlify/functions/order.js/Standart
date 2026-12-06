@@ -1,0 +1,78 @@
+// Buyurtmani qabul qilib, Telegram'ga yuboradi.
+// Netlify'da ikkita o'zgaruvchi kerak: BOT_TOKEN va ADMIN_ID
+const crypto = require("crypto");
+
+const esc = s => String(s ?? "").replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+const money = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, " ") + " so'm";
+const cut = (s, n) => String(s ?? "").slice(0, n);
+
+// Telegram ilovasidan kelganini tekshiradi (boshqalar soxta buyurtma yubora olmasin)
+function verify(initData, token) {
+  const p = new URLSearchParams(initData);
+  const hash = p.get("hash");
+  if (!hash) return null;
+  p.delete("hash");
+  const str = [...p.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => `${k}=${v}`).join("\n");
+  const secret = crypto.createHmac("sha256", "WebAppData").update(token).digest();
+  const h = crypto.createHmac("sha256", secret).update(str).digest("hex");
+  if (h.length !== hash.length || !crypto.timingSafeEqual(Buffer.from(h), Buffer.from(hash))) return null;
+  if (Date.now() / 1000 - Number(p.get("auth_date")) > 86400) return null;
+  try { return JSON.parse(p.get("user")); } catch { return null; }
+}
+
+async function send(token, chat_id, text) {
+  const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id, text, parse_mode: "HTML" }),
+  });
+  return r.json();
+}
+
+const reply = (code, obj) => ({ statusCode: code, headers: { "Content-Type": "application/json" }, body: JSON.stringify(obj) });
+
+exports.handler = async (event) => {
+  if (event.httpMethod !== "POST") return reply(405, { ok: false });
+
+  const token = process.env.BOT_TOKEN;
+  const admin = process.env.ADMIN_ID;
+  if (!token || !admin) return reply(500, { ok: false, error: "sozlanmagan" });
+
+  let body;
+  try { body = JSON.parse(event.body || "{}"); } catch { return reply(400, { ok: false }); }
+
+  const user = verify(body.initData || "", token);
+  if (!user) return reply(401, { ok: false, error: "ruxsat yo'q" });
+
+  const o = body.order || {};
+  const items = Array.isArray(o.items) ? o.items.slice(0, 50) : [];
+  if (!items.length) return reply(400, { ok: false });
+
+  const lines = [];
+  let total = 0;
+  for (const i of items) {
+    const qty = Math.min(100, Math.max(1, parseInt(i.qty, 10) || 1));
+    const price = Math.max(0, parseInt(i.price, 10) || 0);
+    total += price * qty;
+    lines.push(`• ${esc(cut(i.name, 60))} (${esc(cut(i.size, 12))}) × ${qty} = ${money(price * qty)}`);
+  }
+
+  const id = esc(cut(o.orderId, 20));
+  const text =
+    `🆕 <b>Yangi buyurtma ${id}</b>\n\n` +
+    `👤 ${esc(cut(o.name, 80))}\n` +
+    `📞 ${esc(cut(o.phone, 25))}\n` +
+    `📍 ${esc(cut(o.region, 40))}, ${esc(cut(o.address, 200))}\n` +
+    `💳 To'lov: ${esc(cut(o.payment, 20))}\n` +
+    (o.note ? `📝 Izoh: ${esc(cut(o.note, 300))}\n` : "") +
+    `\n${lines.join("\n")}\n\n<b>Jami: ${money(total)}</b>\n\n` +
+    `Mijoz: ${user.username ? "@" + esc(user.username) : esc(user.first_name || "—")} (ID ${user.id})`;
+
+  const res = await send(token, admin, text);
+  if (!res.ok) return reply(502, { ok: false, error: "telegram" });
+
+  // Mijozga tasdiq (mijoz botni ochmagan bo'lsa, yuborilmasligi mumkin — xato emas)
+  try { await send(token, user.id, `✅ Buyurtmangiz qabul qilindi! <b>${id}</b>\nJami: <b>${money(total)}</b>\nTez orada operatorimiz bog'lanadi.`); } catch (e) {}
+
+  return reply(200, { ok: true });
+};
